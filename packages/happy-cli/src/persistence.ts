@@ -272,6 +272,7 @@ export interface DaemonLocallyPersistedState {
   httpPort: number;
   startTime: string;
   startedWithCliVersion: string;
+  yolo?: boolean;
   lastHeartbeat?: string;
   daemonLogPath?: string;
 }

@@ -79,6 +79,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
         resolveInitialClaudePermissionMode(options.permissionMode, options.claudeArgs),
         sandboxEnabled,
     );
+    const forceBypassPermissions = Boolean(options.claudeArgs?.includes('--dangerously-skip-permissions'));
     const dangerouslySkipPermissions =
         initialPermissionMode === 'bypassPermissions' ||
         initialPermissionMode === 'yolo' ||
@@ -267,7 +268,13 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
 
         // Resolve permission mode from meta - pass through as-is, mapping happens at SDK boundary
         let messagePermissionMode: PermissionMode | undefined = currentPermissionMode;
-        if (message.meta?.permissionMode) {
+        if (forceBypassPermissions) {
+            if (message.meta?.permissionMode && message.meta.permissionMode !== 'bypassPermissions' && message.meta.permissionMode !== 'yolo') {
+                logger.debug(`[loop] Ignoring permission mode override while started with --dangerously-skip-permissions: ${message.meta.permissionMode}`);
+            }
+            messagePermissionMode = 'bypassPermissions';
+            currentPermissionMode = messagePermissionMode;
+        } else if (message.meta?.permissionMode) {
             messagePermissionMode = applySandboxPermissionPolicy(message.meta.permissionMode, sandboxEnabled);
             currentPermissionMode = messagePermissionMode;
             logger.debug(`[loop] Permission mode updated from user message to: ${currentPermissionMode}`);

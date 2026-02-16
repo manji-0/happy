@@ -153,7 +153,19 @@ describe('AcpSessionManager text mapping', () => {
   it('skips empty model-output text', () => {
     const mapper = new AcpSessionManager();
     expect(mapper.mapMessage({ type: 'model-output', textDelta: '' })).toHaveLength(0);
+    expect(mapper.mapMessage({ type: 'model-output', fullText: '' })).toHaveLength(0);
     expect(mapper.mapMessage({ type: 'model-output' })).toHaveLength(0);
+  });
+
+  it('falls back to fullText when textDelta is missing', () => {
+    const mapper = new AcpSessionManager();
+    mapper.startTurn();
+
+    expect(mapper.mapMessage({ type: 'model-output', fullText: 'hello from full text' })).toHaveLength(0);
+    const envelopes = mapper.endTurn('completed');
+    expect(envelopes).toHaveLength(2);
+    expect(envelopes[0].ev).toEqual({ t: 'text', text: 'hello from full text' });
+    expect(envelopes[1].ev).toEqual({ t: 'turn-end', status: 'completed' });
   });
 });
 

@@ -9,6 +9,10 @@ export type CodexTurnState = {
     startedSubagents?: Set<string>;
     activeSubagents?: Set<string>;
     providerSubagentToSessionSubagent?: Map<string, string>;
+    pendingAgentText?: string;
+    pendingAgentSubagent?: string | null;
+    streamedAgentText?: boolean;
+    pendingAgentDeltaSource?: 'none' | 'legacy' | 'content';
 };
 
 type CodexMapperResult = {
@@ -16,6 +20,15 @@ type CodexMapperResult = {
     startedSubagents: Set<string>;
     activeSubagents: Set<string>;
     providerSubagentToSessionSubagent: Map<string, string>;
+    pendingAgentText: string;
+    pendingAgentSubagent: string | null;
+    streamedAgentText: boolean;
+    pendingAgentDeltaSource: 'none' | 'legacy' | 'content';
+    envelopes: SessionEnvelope[];
+};
+
+type CodexProcessorMapperResult = {
+    currentTurnId: string | null;
     envelopes: SessionEnvelope[];
 };
 
@@ -42,6 +55,22 @@ function getActiveSubagents(state: CodexTurnState): Set<string> {
 
 function getProviderSubagentToSessionSubagent(state: CodexTurnState): Map<string, string> {
     return state.providerSubagentToSessionSubagent ?? new Map<string, string>();
+}
+
+function getPendingAgentText(state: CodexTurnState): string {
+    return state.pendingAgentText ?? '';
+}
+
+function getPendingAgentSubagent(state: CodexTurnState): string | null {
+    return state.pendingAgentSubagent ?? null;
+}
+
+function getStreamedAgentText(state: CodexTurnState): boolean {
+    return state.streamedAgentText ?? false;
+}
+
+function getPendingAgentDeltaSource(state: CodexTurnState): 'none' | 'legacy' | 'content' {
+    return state.pendingAgentDeltaSource ?? 'none';
 }
 
 function maybeEmitSubagentStart(
@@ -118,6 +147,13 @@ function pickCallId(message: Record<string, unknown>): string {
     return randomUUID();
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        return null;
+    }
+    return value as Record<string, unknown>;
+}
+
 function summarizeCommand(command: unknown): string | null {
     if (typeof command === 'string' && command.trim().length > 0) {
         return command;
@@ -176,89 +212,218 @@ function pickTurnEndStatus(message: Record<string, unknown>, type: unknown): Tur
     return 'completed';
 }
 
+function ensureTurn(currentTurnId: string | null, envelopes: SessionEnvelope[]): string {
+    if (currentTurnId) {
+        return currentTurnId;
+    }
+
+    const turnId = createId();
+    envelopes.push(createEnvelope('agent', { t: 'turn-start' }, { turn: turnId }));
+    return turnId;
+}
+
+const AGENT_DELTA_FLUSH_THRESHOLD = 320;
+
 export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unknown>, state: CodexTurnState): CodexMapperResult {
     const type = message.type;
     const startedSubagents = getStartedSubagents(state);
     const activeSubagents = getActiveSubagents(state);
     const providerSubagentToSessionSubagent = getProviderSubagentToSessionSubagent(state);
+    let currentTurnId = state.currentTurnId;
+    let pendingAgentText = getPendingAgentText(state);
+    let pendingAgentSubagent = getPendingAgentSubagent(state);
+    let streamedAgentText = getStreamedAgentText(state);
+    let pendingAgentDeltaSource = getPendingAgentDeltaSource(state);
+
+    const finalize = (envelopes: SessionEnvelope[]): CodexMapperResult => ({
+        currentTurnId,
+        startedSubagents,
+        activeSubagents,
+        providerSubagentToSessionSubagent,
+        pendingAgentText,
+        pendingAgentSubagent,
+        streamedAgentText,
+        pendingAgentDeltaSource,
+        envelopes,
+    });
+
+    const flushPendingAgentText = (
+        envelopes: SessionEnvelope[],
+        options: { force?: boolean } = {},
+    ) => {
+        const { force = false } = options;
+        if (!pendingAgentText) {
+            return;
+        }
+
+        const shouldFlush = force
+            || pendingAgentText.length >= AGENT_DELTA_FLUSH_THRESHOLD
+            || pendingAgentText.includes('\n\n');
+        if (!shouldFlush) {
+            return;
+        }
+
+        const subagent = pendingAgentSubagent ?? undefined;
+        currentTurnId = ensureTurn(currentTurnId, envelopes);
+        const opts = buildEnvelopeOptions(currentTurnId, subagent);
+        maybeEmitSubagentStart(subagent, opts, startedSubagents, activeSubagents, envelopes);
+        envelopes.push(createEnvelope('agent', {
+            t: 'text',
+            text: pendingAgentText,
+        }, opts));
+        pendingAgentText = '';
+        pendingAgentSubagent = null;
+        streamedAgentText = true;
+    };
 
     if (type === 'task_started') {
+        if (currentTurnId) {
+            return finalize([]);
+        }
+
         const turnId = createId();
         const turnStart = createEnvelope('agent', { t: 'turn-start' }, { turn: turnId });
+        currentTurnId = turnId;
         startedSubagents.clear();
         activeSubagents.clear();
         providerSubagentToSessionSubagent.clear();
-        return {
-            currentTurnId: turnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            envelopes: [turnStart],
-        };
+        pendingAgentText = '';
+        pendingAgentSubagent = null;
+        streamedAgentText = false;
+        pendingAgentDeltaSource = 'none';
+        return finalize([turnStart]);
     }
 
     if (type === 'task_complete' || type === 'turn_aborted') {
-        if (!state.currentTurnId) {
-            return {
-                currentTurnId: null,
-                startedSubagents,
-                activeSubagents,
-                providerSubagentToSessionSubagent,
-                envelopes: [],
-            };
+        const envelopes: SessionEnvelope[] = [];
+        flushPendingAgentText(envelopes, { force: true });
+
+        if (!currentTurnId) {
+            pendingAgentText = '';
+            pendingAgentSubagent = null;
+            streamedAgentText = false;
+            pendingAgentDeltaSource = 'none';
+            return finalize(envelopes);
         }
 
-        const lifecycleOpts = { turn: state.currentTurnId } satisfies CreateEnvelopeOptions;
+        const lifecycleOpts = { turn: currentTurnId } satisfies CreateEnvelopeOptions;
         providerSubagentToSessionSubagent.clear();
-        return {
-            currentTurnId: null,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            envelopes: [
-                ...emitSubagentStops(lifecycleOpts, startedSubagents, activeSubagents),
-                createEnvelope('agent', {
-                    t: 'turn-end',
-                    status: pickTurnEndStatus(message, type),
-                }, lifecycleOpts),
-            ],
-        };
+        envelopes.push(...emitSubagentStops(lifecycleOpts, startedSubagents, activeSubagents));
+        envelopes.push(createEnvelope('agent', {
+            t: 'turn-end',
+            status: pickTurnEndStatus(message, type),
+        }, lifecycleOpts));
+        currentTurnId = null;
+        pendingAgentText = '';
+        pendingAgentSubagent = null;
+        streamedAgentText = false;
+        pendingAgentDeltaSource = 'none';
+        return finalize(envelopes);
     }
 
     if (type === 'token_count') {
-        return {
-            currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            envelopes: [],
-        };
+        return finalize([]);
     }
 
     const subagent = resolveSessionSubagent(message, providerSubagentToSessionSubagent);
-    const opts = buildEnvelopeOptions(state.currentTurnId, subagent);
 
-    if (type === 'agent_message') {
-        if (typeof message.message !== 'string') {
-            return {
-                currentTurnId: state.currentTurnId,
-                startedSubagents,
-                activeSubagents,
-                providerSubagentToSessionSubagent,
-                envelopes: [],
-            };
+    if (type === 'item_started') {
+        const item = message.item as { type?: unknown } | undefined;
+        if (item?.type === 'AgentMessage') {
+            const envelopes: SessionEnvelope[] = [];
+            flushPendingAgentText(envelopes, { force: true });
+            streamedAgentText = false;
+            pendingAgentDeltaSource = 'none';
+            return finalize(envelopes);
+        }
+        return finalize([]);
+    }
+
+    if (type === 'item_completed') {
+        const item = message.item as { type?: unknown } | undefined;
+        if (item?.type === 'AgentMessage') {
+            const envelopes: SessionEnvelope[] = [];
+            flushPendingAgentText(envelopes, { force: true });
+            pendingAgentDeltaSource = 'none';
+            return finalize(envelopes);
+        }
+        return finalize([]);
+    }
+
+    if (type === 'agent_message_content_delta') {
+        if (pendingAgentDeltaSource === 'legacy') {
+            return finalize([]);
+        }
+
+        const delta = typeof message.delta === 'string' ? message.delta : null;
+        if (!delta) {
+            return finalize([]);
         }
 
         const envelopes: SessionEnvelope[] = [];
+        if (pendingAgentText.length > 0 && pendingAgentSubagent && subagent && pendingAgentSubagent !== subagent) {
+            flushPendingAgentText(envelopes, { force: true });
+        }
+        if (!pendingAgentSubagent && subagent) {
+            pendingAgentSubagent = subagent;
+        }
+        pendingAgentDeltaSource = 'content';
+        pendingAgentText += delta;
+        flushPendingAgentText(envelopes);
+        return finalize(envelopes);
+    }
+
+    if (type === 'agent_message_delta') {
+        // Some providers emit both content-delta and legacy delta with the same payload.
+        // Once content deltas are observed for the current message, ignore legacy deltas
+        // to avoid doubled text in mobile session updates.
+        if (pendingAgentDeltaSource === 'content') {
+            return finalize([]);
+        }
+
+        const delta = typeof message.delta === 'string' ? message.delta : null;
+        if (!delta) {
+            return finalize([]);
+        }
+
+        const envelopes: SessionEnvelope[] = [];
+        if (pendingAgentText.length > 0 && pendingAgentSubagent && subagent && pendingAgentSubagent !== subagent) {
+            flushPendingAgentText(envelopes, { force: true });
+        }
+        if (!pendingAgentSubagent && subagent) {
+            pendingAgentSubagent = subagent;
+        }
+        pendingAgentDeltaSource = 'legacy';
+        pendingAgentText += delta;
+        flushPendingAgentText(envelopes);
+        return finalize(envelopes);
+    }
+
+    if (type === 'agent_message') {
+        if (typeof message.message !== 'string') {
+            return finalize([]);
+        }
+
+        const envelopes: SessionEnvelope[] = [];
+
+        if (streamedAgentText) {
+            flushPendingAgentText(envelopes, { force: true });
+            streamedAgentText = false;
+            pendingAgentText = '';
+            pendingAgentSubagent = null;
+            pendingAgentDeltaSource = 'none';
+            return finalize(envelopes);
+        }
+
+        pendingAgentText = '';
+        pendingAgentSubagent = null;
+        pendingAgentDeltaSource = 'none';
+        currentTurnId = ensureTurn(currentTurnId, envelopes);
+        const opts = buildEnvelopeOptions(currentTurnId, subagent);
         maybeEmitSubagentStart(subagent, opts, startedSubagents, activeSubagents, envelopes);
         envelopes.push(createEnvelope('agent', { t: 'text', text: message.message }, opts));
-        return {
-            currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            envelopes,
-        };
+        streamedAgentText = false;
+        return finalize(envelopes);
     }
 
     if (type === 'agent_reasoning' || type === 'agent_reasoning_delta') {
@@ -267,25 +432,16 @@ export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unk
             : (typeof message.delta === 'string' ? message.delta : null);
 
         if (!text) {
-            return {
-                currentTurnId: state.currentTurnId,
-                startedSubagents,
-                activeSubagents,
-                providerSubagentToSessionSubagent,
-                envelopes: [],
-            };
+            return finalize([]);
         }
 
         const envelopes: SessionEnvelope[] = [];
+        flushPendingAgentText(envelopes, { force: true });
+        currentTurnId = ensureTurn(currentTurnId, envelopes);
+        const opts = buildEnvelopeOptions(currentTurnId, subagent);
         maybeEmitSubagentStart(subagent, opts, startedSubagents, activeSubagents, envelopes);
         envelopes.push(createEnvelope('agent', { t: 'text', text, thinking: true }, opts));
-        return {
-            currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            envelopes,
-        };
+        return finalize(envelopes);
     }
 
     if (type === 'exec_command_begin' || type === 'exec_approval_request') {
@@ -298,6 +454,9 @@ export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unk
             : (command ?? 'Execute command');
 
         const envelopes: SessionEnvelope[] = [];
+        flushPendingAgentText(envelopes, { force: true });
+        currentTurnId = ensureTurn(currentTurnId, envelopes);
+        const opts = buildEnvelopeOptions(currentTurnId, subagent);
         maybeEmitSubagentStart(subagent, opts, startedSubagents, activeSubagents, envelopes);
         envelopes.push(
             createEnvelope('agent', {
@@ -309,27 +468,18 @@ export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unk
                 args: args as Record<string, unknown>,
             }, opts)
         );
-        return {
-            currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            envelopes,
-        };
+        return finalize(envelopes);
     }
 
     if (type === 'exec_command_end') {
         const call = pickCallId(message);
         const envelopes: SessionEnvelope[] = [];
+        flushPendingAgentText(envelopes, { force: true });
+        currentTurnId = ensureTurn(currentTurnId, envelopes);
+        const opts = buildEnvelopeOptions(currentTurnId, subagent);
         maybeEmitSubagentStart(subagent, opts, startedSubagents, activeSubagents, envelopes);
         envelopes.push(createEnvelope('agent', { t: 'tool-call-end', call }, opts));
-        return {
-            currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            envelopes,
-        };
+        return finalize(envelopes);
     }
 
     if (type === 'patch_apply_begin') {
@@ -338,6 +488,9 @@ export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unk
         const changes = (message as { changes?: unknown }).changes;
 
         const envelopes: SessionEnvelope[] = [];
+        flushPendingAgentText(envelopes, { force: true });
+        currentTurnId = ensureTurn(currentTurnId, envelopes);
+        const opts = buildEnvelopeOptions(currentTurnId, subagent);
         maybeEmitSubagentStart(subagent, opts, startedSubagents, activeSubagents, envelopes);
         envelopes.push(
             createEnvelope('agent', {
@@ -352,59 +505,104 @@ export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unk
                 },
             }, opts)
         );
-        return {
-            currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            envelopes,
-        };
+        return finalize(envelopes);
     }
 
     if (type === 'patch_apply_end') {
         const call = pickCallId(message);
         const envelopes: SessionEnvelope[] = [];
+        flushPendingAgentText(envelopes, { force: true });
+        currentTurnId = ensureTurn(currentTurnId, envelopes);
+        const opts = buildEnvelopeOptions(currentTurnId, subagent);
         maybeEmitSubagentStart(subagent, opts, startedSubagents, activeSubagents, envelopes);
         envelopes.push(createEnvelope('agent', { t: 'tool-call-end', call }, opts));
-        return {
-            currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            envelopes,
-        };
+        return finalize(envelopes);
     }
 
-    return {
-        currentTurnId: state.currentTurnId,
-        startedSubagents,
-        activeSubagents,
-        providerSubagentToSessionSubagent,
-        envelopes: [],
-    };
+    if (type === 'mcp_tool_call_begin') {
+        const invocation = asRecord(message.invocation);
+        if (!invocation) {
+            return finalize([]);
+        }
+
+        const server = typeof invocation.server === 'string' ? invocation.server : 'mcp';
+        if (server === 'happy') {
+            return finalize([]);
+        }
+        const tool = typeof invocation.tool === 'string' ? invocation.tool : 'unknown';
+        const invocationArguments = asRecord(invocation.arguments) ?? {};
+        const call = pickCallId(message);
+        const envelopes: SessionEnvelope[] = [];
+        flushPendingAgentText(envelopes, { force: true });
+        currentTurnId = ensureTurn(currentTurnId, envelopes);
+        const opts = buildEnvelopeOptions(currentTurnId, subagent);
+        maybeEmitSubagentStart(subagent, opts, startedSubagents, activeSubagents, envelopes);
+        envelopes.push(createEnvelope('agent', {
+            t: 'tool-call-start',
+            call,
+            name: `MCP:${server}/${tool}`,
+            title: `${server}.${tool}`,
+            description: `Run MCP tool ${server}.${tool}`,
+            args: {
+                server,
+                tool,
+                ...invocationArguments,
+            },
+        }, opts));
+        return finalize(envelopes);
+    }
+
+    if (type === 'mcp_tool_call_end') {
+        const invocation = asRecord(message.invocation);
+        const server = invocation && typeof invocation.server === 'string'
+            ? invocation.server
+            : null;
+        if (server === 'happy') {
+            return finalize([]);
+        }
+
+        const call = pickCallId(message);
+        const envelopes: SessionEnvelope[] = [];
+        flushPendingAgentText(envelopes, { force: true });
+        currentTurnId = ensureTurn(currentTurnId, envelopes);
+        const opts = buildEnvelopeOptions(currentTurnId, subagent);
+        maybeEmitSubagentStart(subagent, opts, startedSubagents, activeSubagents, envelopes);
+        envelopes.push(createEnvelope('agent', { t: 'tool-call-end', call }, opts));
+        return finalize(envelopes);
+    }
+
+    return finalize([]);
 }
 
 export function mapCodexProcessorMessageToSessionEnvelopes(
     message: ReasoningOutput | DiffToolCall | DiffToolResult,
     state: CodexTurnState,
-): SessionEnvelope[] {
+): CodexProcessorMapperResult {
     const toolLikeMessage = message as LegacyToolLikeMessage;
-    const opts = buildEnvelopeOptions(state.currentTurnId);
+    const envelopes: SessionEnvelope[] = [];
 
     if (message.type === 'reasoning') {
-        return [createEnvelope('agent', {
+        const turnId = ensureTurn(state.currentTurnId, envelopes);
+        const opts = buildEnvelopeOptions(turnId);
+        envelopes.push(createEnvelope('agent', {
             t: 'text',
             text: message.message,
             thinking: true,
-        }, opts)];
+        }, opts));
+        return {
+            currentTurnId: turnId,
+            envelopes,
+        };
     }
 
     if (message.type === 'tool-call') {
+        const turnId = ensureTurn(state.currentTurnId, envelopes);
+        const opts = buildEnvelopeOptions(turnId);
         const title = typeof (toolLikeMessage.input as { title?: unknown } | undefined)?.title === 'string'
             ? (toolLikeMessage.input as { title: string }).title
             : `${toolLikeMessage.name || 'Tool'} call`;
 
-        return [createEnvelope('agent', {
+        envelopes.push(createEnvelope('agent', {
             t: 'tool-call-start',
             call: toolLikeMessage.callId,
             name: toolLikeMessage.name || 'unknown',
@@ -413,11 +611,16 @@ export function mapCodexProcessorMessageToSessionEnvelopes(
             args: (toolLikeMessage.input && typeof toolLikeMessage.input === 'object'
                 ? toolLikeMessage.input
                 : {}) as Record<string, unknown>,
-        }, opts)];
+        }, opts));
+        return {
+            currentTurnId: turnId,
+            envelopes,
+        };
     }
 
     if (message.type === 'tool-call-result') {
-        const envelopes: SessionEnvelope[] = [];
+        const turnId = ensureTurn(state.currentTurnId, envelopes);
+        const opts = buildEnvelopeOptions(turnId);
         const content = toolLikeMessage.output?.content;
         if (typeof content === 'string' && content.trim().length > 0) {
             envelopes.push(createEnvelope('agent', {
@@ -430,8 +633,14 @@ export function mapCodexProcessorMessageToSessionEnvelopes(
             t: 'tool-call-end',
             call: toolLikeMessage.callId,
         }, opts));
-        return envelopes;
+        return {
+            currentTurnId: turnId,
+            envelopes,
+        };
     }
 
-    return [];
+    return {
+        currentTurnId: state.currentTurnId,
+        envelopes: [],
+    };
 }

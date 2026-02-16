@@ -104,17 +104,22 @@ import { extractNoSandboxFlag } from './utils/sandboxFlags'
       
       // Parse startedBy argument
       let startedBy: 'daemon' | 'terminal' | undefined = undefined;
+      let yolo = false;
       const codexArgs = extractNoSandboxFlag(args.slice(1));
       for (let i = 0; i < codexArgs.args.length; i++) {
         if (codexArgs.args[i] === '--started-by') {
           startedBy = codexArgs.args[++i] as 'daemon' | 'terminal';
+          continue;
+        }
+        if (codexArgs.args[i] === '--yolo') {
+          yolo = true;
         }
       }
       
       const {
         credentials
       } = await authAndSetupMachineIfNeeded();
-      await runCodex({credentials, startedBy, noSandbox: codexArgs.noSandbox});
+      await runCodex({credentials, startedBy, noSandbox: codexArgs.noSandbox, yolo});
       // Do not force exit here; allow instrumentation to show lingering handles
     } catch (error) {
       console.error(chalk.red('Error:'), error instanceof Error ? error.message : 'Unknown error')
@@ -310,9 +315,14 @@ import { extractNoSandboxFlag } from './utils/sandboxFlags'
       
       // Parse startedBy argument
       let startedBy: 'daemon' | 'terminal' | undefined = undefined;
+      let yolo = false;
       for (let i = 1; i < args.length; i++) {
         if (args[i] === '--started-by') {
           startedBy = args[++i] as 'daemon' | 'terminal';
+          continue;
+        }
+        if (args[i] === '--yolo') {
+          yolo = true;
         }
       }
       
@@ -333,7 +343,7 @@ import { extractNoSandboxFlag } from './utils/sandboxFlags'
         await new Promise(resolve => setTimeout(resolve, 200));
       }
 
-      await runGemini({credentials, startedBy});
+      await runGemini({credentials, startedBy, yolo});
     } catch (error) {
       console.error(chalk.red('Error:'), error instanceof Error ? error.message : 'Unknown error')
       if (process.env.DEBUG) {
@@ -424,6 +434,7 @@ import { extractNoSandboxFlag } from './utils/sandboxFlags'
   } else if (subcommand === 'daemon') {
     // Show daemon management help
     const daemonSubcommand = args[1]
+    const daemonYolo = args.includes('--yolo')
 
     if (daemonSubcommand === 'list') {
       try {
@@ -457,7 +468,11 @@ import { extractNoSandboxFlag } from './utils/sandboxFlags'
 
     } else if (daemonSubcommand === 'start') {
       // Spawn detached daemon process
-      const child = spawnHappyCLI(['daemon', 'start-sync'], {
+      const daemonStartArgs = ['daemon', 'start-sync'];
+      if (daemonYolo) {
+        daemonStartArgs.push('--yolo');
+      }
+      const child = spawnHappyCLI(daemonStartArgs, {
         detached: true,
         stdio: 'ignore',
         env: process.env
@@ -482,7 +497,7 @@ import { extractNoSandboxFlag } from './utils/sandboxFlags'
       }
       process.exit(0);
     } else if (daemonSubcommand === 'start-sync') {
-      await startDaemon()
+      await startDaemon({ yolo: daemonYolo })
       process.exit(0)
     } else if (daemonSubcommand === 'stop') {
       await stopDaemon()
@@ -519,7 +534,7 @@ import { extractNoSandboxFlag } from './utils/sandboxFlags'
 ${chalk.bold('happy daemon')} - Daemon management
 
 ${chalk.bold('Usage:')}
-  happy daemon start              Start the daemon (detached)
+  happy daemon start [--yolo]     Start the daemon (detached)
   happy daemon stop               Stop the daemon (sessions stay alive)
   happy daemon status             Show daemon status
   happy daemon list               List active sessions

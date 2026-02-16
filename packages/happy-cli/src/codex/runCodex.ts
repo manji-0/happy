@@ -31,6 +31,7 @@ import { stopCaffeinate } from "@/utils/caffeinate";
 import { connectionState } from '@/utils/serverConnectionErrors';
 import { setupOfflineReconnection } from '@/utils/setupOfflineReconnection';
 import type { ApiSessionClient } from '@/api/apiSession';
+import type { SessionEnvelope } from '@slopus/happy-wire';
 import { resolveCodexExecutionPolicy } from './executionPolicy';
 import { mapCodexMcpMessageToSessionEnvelopes, mapCodexProcessorMessageToSessionEnvelopes } from './utils/sessionProtocolMapper';
 
@@ -41,6 +42,76 @@ type ReadyEventOptions = {
     sendReady: () => void;
     notify?: () => void;
 };
+
+export function mirrorSessionEnvelopeForLegacyCodexClients(
+    session: Pick<ApiSessionClient, 'sendCodexMessage'>,
+    envelope: SessionEnvelope,
+): void {
+    if (envelope.role !== 'agent') {
+        return;
+    }
+
+    if (envelope.ev.t === 'text') {
+        if (!envelope.ev.text) {
+            return;
+        }
+
+        session.sendCodexMessage(
+            envelope.ev.thinking
+                ? { type: 'reasoning', message: envelope.ev.text }
+                : { type: 'message', message: envelope.ev.text },
+        );
+        return;
+    }
+
+    if (envelope.ev.t === 'service') {
+        if (!envelope.ev.text) {
+            return;
+        }
+        session.sendCodexMessage({ type: 'message', message: envelope.ev.text });
+        return;
+    }
+
+    if (envelope.ev.t === 'tool-call-start') {
+        session.sendCodexMessage({
+            type: 'tool-call',
+            id: envelope.id,
+            callId: envelope.ev.call,
+            name: envelope.ev.name,
+            input: {
+                ...envelope.ev.args,
+                _title: envelope.ev.title,
+                _description: envelope.ev.description,
+            },
+        });
+        return;
+    }
+
+    if (envelope.ev.t === 'tool-call-end') {
+        session.sendCodexMessage({
+            type: 'tool-call-result',
+            id: envelope.id,
+            callId: envelope.ev.call,
+            output: { status: 'completed' },
+        });
+        return;
+    }
+
+    if (envelope.ev.t === 'file') {
+        session.sendCodexMessage({
+            type: 'tool-call',
+            id: envelope.id,
+            callId: envelope.id,
+            name: 'file',
+            input: {
+                ref: envelope.ev.ref,
+                name: envelope.ev.name,
+                size: envelope.ev.size,
+                ...(envelope.ev.image ? { image: envelope.ev.image } : {}),
+            },
+        });
+    }
+}
 
 /**
  * Notify connected clients when Codex finishes processing and the queue is idle.
@@ -69,6 +140,7 @@ export async function runCodex(opts: {
     credentials: Credentials;
     startedBy?: 'daemon' | 'terminal';
     noSandbox?: boolean;
+    yolo?: boolean;
 }): Promise<void> {
     // Use shared PermissionMode type for cross-agent compatibility
     type PermissionMode = import('@/api/types').PermissionMode;
@@ -89,7 +161,7 @@ export async function runCodex(opts: {
     const api = await ApiClient.create(opts.credentials);
 
     // Log startup options
-    logger.debug(`[codex] Starting with options: startedBy=${opts.startedBy || 'terminal'}`);
+    logger.debug(`[codex] Starting with options: startedBy=${opts.startedBy || 'terminal'}, yolo=${opts.yolo ? 'true' : 'false'}`);
 
     //
     // Machine
@@ -117,6 +189,7 @@ export async function runCodex(opts: {
         machineId,
         startedBy: opts.startedBy,
         sandbox: sandboxConfig,
+        dangerouslySkipPermissions: opts.yolo ? true : undefined,
     });
     const response = await api.getOrCreateSession({ tag: sessionTag, metadata, state });
 
@@ -163,13 +236,20 @@ export async function runCodex(opts: {
 
     // Track current overrides to apply per message
     // Use shared PermissionMode type from api/types for cross-agent compatibility
-    let currentPermissionMode: import('@/api/types').PermissionMode | undefined = undefined;
+    const forceYoloMode = Boolean(opts.yolo);
+    let currentPermissionMode: import('@/api/types').PermissionMode | undefined = forceYoloMode ? 'yolo' : undefined;
     let currentModel: string | undefined = undefined;
 
     session.onUserMessage((message) => {
         // Resolve permission mode (accept all modes, will be mapped in switch statement)
         let messagePermissionMode = currentPermissionMode;
-        if (message.meta?.permissionMode) {
+        if (forceYoloMode) {
+            if (message.meta?.permissionMode && message.meta.permissionMode !== 'yolo') {
+                logger.debug(`[Codex] Ignoring permission mode override while started with --yolo: ${message.meta.permissionMode}`);
+            }
+            messagePermissionMode = 'yolo';
+            currentPermissionMode = 'yolo';
+        } else if (message.meta?.permissionMode) {
             messagePermissionMode = message.meta.permissionMode as import('@/api/types').PermissionMode;
             currentPermissionMode = messagePermissionMode;
             logger.debug(`[Codex] Permission mode updated from user message to: ${currentPermissionMode}`);
@@ -198,6 +278,21 @@ export async function runCodex(opts: {
     let codexStartedSubagents = new Set<string>();
     let codexActiveSubagents = new Set<string>();
     let codexProviderSubagentToSessionSubagent = new Map<string, string>();
+    let codexPendingAgentText = '';
+    let codexPendingAgentSubagent: string | null = null;
+    let codexStreamedAgentText = false;
+    let codexPendingAgentDeltaSource: 'none' | 'legacy' | 'content' = 'none';
+    const mirrorSessionTextForLegacyClients = opts.startedBy === 'daemon';
+    const sendSessionEnvelope = (envelope: SessionEnvelope) => {
+        session.sendSessionProtocolMessage(envelope);
+
+        // Compatibility path: older mobile clients may only render legacy Codex messages.
+        if (!mirrorSessionTextForLegacyClients) {
+            return;
+        }
+
+        mirrorSessionEnvelopeForLegacyCodexClients(session, envelope);
+    };
     session.keepAlive(thinking, 'remote');
     // Periodic keep-alive; store handle so we can clear on exit
     const keepAliveInterval = setInterval(() => {
@@ -406,15 +501,17 @@ export async function runCodex(opts: {
     }
     permissionHandler = new CodexPermissionHandler(session);
     const reasoningProcessor = new ReasoningProcessor((message) => {
-        const envelopes = mapCodexProcessorMessageToSessionEnvelopes(message, { currentTurnId });
-        for (const envelope of envelopes) {
-            session.sendSessionProtocolMessage(envelope);
+        const mapped = mapCodexProcessorMessageToSessionEnvelopes(message, { currentTurnId });
+        currentTurnId = mapped.currentTurnId;
+        for (const envelope of mapped.envelopes) {
+            sendSessionEnvelope(envelope);
         }
     });
     const diffProcessor = new DiffProcessor((message) => {
-        const envelopes = mapCodexProcessorMessageToSessionEnvelopes(message, { currentTurnId });
-        for (const envelope of envelopes) {
-            session.sendSessionProtocolMessage(envelope);
+        const mapped = mapCodexProcessorMessageToSessionEnvelopes(message, { currentTurnId });
+        currentTurnId = mapped.currentTurnId;
+        for (const envelope of mapped.envelopes) {
+            sendSessionEnvelope(envelope);
         }
     });
     client.setPermissionHandler(permissionHandler);
@@ -512,13 +609,21 @@ export async function runCodex(opts: {
                 startedSubagents: codexStartedSubagents,
                 activeSubagents: codexActiveSubagents,
                 providerSubagentToSessionSubagent: codexProviderSubagentToSessionSubagent,
+                pendingAgentText: codexPendingAgentText,
+                pendingAgentSubagent: codexPendingAgentSubagent,
+                streamedAgentText: codexStreamedAgentText,
+                pendingAgentDeltaSource: codexPendingAgentDeltaSource,
             });
             currentTurnId = mapped.currentTurnId;
             codexStartedSubagents = mapped.startedSubagents;
             codexActiveSubagents = mapped.activeSubagents;
             codexProviderSubagentToSessionSubagent = mapped.providerSubagentToSessionSubagent;
+            codexPendingAgentText = mapped.pendingAgentText;
+            codexPendingAgentSubagent = mapped.pendingAgentSubagent;
+            codexStreamedAgentText = mapped.streamedAgentText;
+            codexPendingAgentDeltaSource = mapped.pendingAgentDeltaSource;
             for (const envelope of mapped.envelopes) {
-                session.sendSessionProtocolMessage(envelope);
+                sendSessionEnvelope(envelope);
             }
         }
     });

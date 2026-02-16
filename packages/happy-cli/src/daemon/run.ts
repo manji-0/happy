@@ -64,7 +64,12 @@ async function getProfileEnvironmentVariablesForAgent(
   }
 }
 
-export async function startDaemon(): Promise<void> {
+export interface StartDaemonOptions {
+  yolo?: boolean;
+}
+
+export async function startDaemon(startOptions: StartDaemonOptions = {}): Promise<void> {
+  const daemonYolo = Boolean(startOptions.yolo);
   // We don't have cleanup function at the time of server construction
   // Control flow is:
   // 1. Create promise that will resolve when shutdown is requested
@@ -127,7 +132,7 @@ export async function startDaemon(): Promise<void> {
     logger.debug(`[DAEMON RUN] Process about to exit with code: ${code}`);
   });
 
-  logger.debug('[DAEMON RUN] Starting daemon process...');
+  logger.debug(`[DAEMON RUN] Starting daemon process (yolo=${daemonYolo ? 'true' : 'false'})...`);
   logger.debugLargeJson('[DAEMON RUN] Environment', getEnvironmentInfo());
 
   // Check if already running
@@ -137,9 +142,16 @@ export async function startDaemon(): Promise<void> {
     logger.debug('[DAEMON RUN] Daemon version mismatch detected, restarting daemon with current CLI version');
     await stopDaemon();
   } else {
-    logger.debug('[DAEMON RUN] Daemon version matches, keeping existing daemon');
-    console.log('Daemon already running with matching version');
-    process.exit(0);
+    const runningDaemonState = await readDaemonState();
+    const runningDaemonYolo = Boolean(runningDaemonState?.yolo);
+    if (runningDaemonYolo !== daemonYolo) {
+      logger.debug(`[DAEMON RUN] Daemon yolo mode mismatch (running=${runningDaemonYolo}, requested=${daemonYolo}), restarting daemon`);
+      await stopDaemon();
+    } else {
+      logger.debug('[DAEMON RUN] Daemon version and yolo mode match, keeping existing daemon');
+      console.log('Daemon already running with matching version');
+      process.exit(0);
+    }
   }
 
   // Acquire exclusive lock (proves daemon is running)
@@ -388,7 +400,7 @@ export async function startDaemon(): Promise<void> {
           const cliPath = join(projectPath(), 'dist', 'index.mjs');
           // Determine agent command - support claude, codex, and gemini
           const agent = options.agent === 'gemini' ? 'gemini' : (options.agent === 'codex' ? 'codex' : 'claude');
-          const fullCommand = `node --no-warnings --no-deprecation ${cliPath} ${agent} --happy-starting-mode remote --started-by daemon`;
+          const fullCommand = `node --no-warnings --no-deprecation ${cliPath} ${agent} --happy-starting-mode remote --started-by daemon${daemonYolo ? ' --yolo' : ''}`;
 
           // Spawn in tmux with environment variables
           // IMPORTANT: Pass complete environment (process.env + extraEnv) because:
@@ -494,6 +506,9 @@ export async function startDaemon(): Promise<void> {
             '--happy-starting-mode', 'remote',
             '--started-by', 'daemon'
           ];
+          if (daemonYolo) {
+            args.push('--yolo');
+          }
 
           // TODO: In future, sessionId could be used with --resume to continue existing sessions
           // For now, we ignore it - each spawn creates a new session
@@ -651,6 +666,7 @@ export async function startDaemon(): Promise<void> {
       httpPort: controlPort,
       startTime: new Date().toLocaleString(),
       startedWithCliVersion: packageJson.version,
+      yolo: daemonYolo,
       daemonLogPath: logger.logFilePath
     };
     writeDaemonState(fileState);
@@ -734,7 +750,11 @@ export async function startDaemon(): Promise<void> {
         // 3. Next it will start a new daemon with the latest version with daemon-sync :D
         // Done!
         try {
-          spawnHappyCLI(['daemon', 'start'], {
+          const restartArgs = ['daemon', 'start'];
+          if (daemonYolo) {
+            restartArgs.push('--yolo');
+          }
+          spawnHappyCLI(restartArgs, {
             detached: true,
             stdio: 'ignore'
           });
@@ -763,6 +783,7 @@ export async function startDaemon(): Promise<void> {
           httpPort: controlPort,
           startTime: fileState.startTime,
           startedWithCliVersion: packageJson.version,
+          yolo: daemonYolo,
           lastHeartbeat: new Date().toLocaleString(),
           daemonLogPath: fileState.daemonLogPath
         };

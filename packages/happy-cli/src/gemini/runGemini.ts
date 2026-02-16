@@ -59,6 +59,7 @@ import { ConversationHistory } from '@/gemini/utils/conversationHistory';
 export async function runGemini(opts: {
   credentials: Credentials;
   startedBy?: 'daemon' | 'terminal';
+  yolo?: boolean;
 }): Promise<void> {
   //
   // Define session
@@ -130,6 +131,7 @@ export async function runGemini(opts: {
     machineId,
     startedBy: opts.startedBy,
     sandbox: sandboxConfig,
+    dangerouslySkipPermissions: opts.yolo ? true : undefined,
   });
   const response = await api.getOrCreateSession({ tag: sessionTag, metadata, state });
 
@@ -206,13 +208,21 @@ export async function runGemini(opts: {
   const conversationHistory = new ConversationHistory({ maxMessages: 20, maxCharacters: 50000 });
 
   // Track current overrides to apply per message
-  let currentPermissionMode: PermissionMode | undefined = undefined;
+  const forceYoloMode = Boolean(opts.yolo);
+  let currentPermissionMode: PermissionMode | undefined = forceYoloMode ? 'yolo' : undefined;
   let currentModel: string | undefined = undefined;
 
   session.onUserMessage((message) => {
     // Resolve permission mode (validate) - same as Codex
     let messagePermissionMode = currentPermissionMode;
-    if (message.meta?.permissionMode) {
+    if (forceYoloMode) {
+      if (message.meta?.permissionMode && message.meta.permissionMode !== 'yolo') {
+        logger.debug(`[Gemini] Ignoring permission mode override while started with --yolo: ${message.meta.permissionMode}`);
+      }
+      messagePermissionMode = 'yolo';
+      currentPermissionMode = 'yolo';
+      updatePermissionMode('yolo');
+    } else if (message.meta?.permissionMode) {
       const validModes: PermissionMode[] = ['default', 'read-only', 'safe-yolo', 'yolo'];
       if (validModes.includes(message.meta.permissionMode as PermissionMode)) {
         messagePermissionMode = message.meta.permissionMode as PermissionMode;
